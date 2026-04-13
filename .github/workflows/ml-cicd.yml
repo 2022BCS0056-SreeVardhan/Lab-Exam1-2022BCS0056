@@ -1,0 +1,156 @@
+name: ML CI/CD Conditional Docker Deployment
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  NAME: "Sree Vardhan Reddy"
+  ROLL_NO: "2022BCS0056"
+  IMAGE_NAME: "sreevardhanreddy_2022bcs0056"
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+
+    outputs:
+      new_mse: ${{ steps.extract_mse.outputs.new_mse }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run training
+        run: |
+          python train.py
+
+      - name: Show metrics file
+        run: |
+          echo "Contents of metrics.json:"
+          cat metrics.json
+
+      - name: Extract MSE from metrics.json
+        id: extract_mse
+        run: |
+          NEW_MSE=$(python -c "import json; print(json.load(open('metrics.json'))['mse'])")
+          echo "new_mse=$NEW_MSE" >> $GITHUB_OUTPUT
+          echo "Extracted MSE: $NEW_MSE"
+
+      - name: Upload model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-artifacts
+          path: |
+            model.pkl
+            metrics.json
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: train
+
+    if: ${{ needs.train.result == 'success' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download model artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: model-artifacts
+          path: downloaded_artifacts
+
+      - name: Move artifact files to root
+        run: |
+          cp downloaded_artifacts/model.pkl .
+          cp downloaded_artifacts/metrics.json .
+          ls -la
+          echo "Downloaded artifact contents:"
+          cat metrics.json
+
+      - name: Compare MSE with BEST_MSE
+        id: compare
+        env:
+          BEST_MSE: ${{ vars.BEST_MSE }}
+          NEW_MSE: ${{ needs.train.outputs.new_mse }}
+        run: |
+          echo "Name: $NAME"
+          echo "Register Number: $ROLL_NO"
+          echo "Stored BEST_MSE: $BEST_MSE"
+          echo "New MSE: $NEW_MSE"
+
+          python <<EOF
+          import os
+          best = float(os.environ["BEST_MSE"])
+          new = float(os.environ["NEW_MSE"])
+
+          if new < best:
+              print("Model improved. Deployment will continue.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("should_deploy=true\n")
+          else:
+              print(f"Model did not improve skipping deployment. Evaluated by: {os.environ['NAME']} - {os.environ['ROLL_NO']}")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("should_deploy=false\n")
+          EOF
+
+      - name: Stop here when model does not improve
+        if: steps.compare.outputs.should_deploy == 'false'
+        run: |
+          echo "Deployment skipped because model did not improve."
+          echo "Name: $NAME"
+          echo "Register Number: $ROLL_NO"
+
+      - name: Login to Docker Hub
+        if: steps.compare.outputs.should_deploy == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and Push Docker image
+        if: steps.compare.outputs.should_deploy == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest
+
+      - name: Update BEST_MSE variable using GitHub Actions API
+        if: steps.compare.outputs.should_deploy == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          NEW_MSE: ${{ needs.train.outputs.new_mse }}
+        run: |
+          curl -L \
+            -X PATCH \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/$REPO/actions/variables/BEST_MSE \
+            -d "{\"name\":\"BEST_MSE\",\"value\":\"$NEW_MSE\"}"
+
+      - name: Success message
+        if: steps.compare.outputs.should_deploy == 'true'
+        run: |
+          echo "Deployment SUCCEEDED"
+          echo "Docker image pushed: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest"
+          echo "Name: $NAME"
+          echo "Register Number: $ROLL_NO"
