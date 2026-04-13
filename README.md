@@ -9,4 +9,4 @@ This project demonstrates a GitHub Actions CI/CD pipeline with:
 - artifact upload
 - deploy job
 - conditional Docker push based on model MSE
-- automatic BEST_MSE update using GitHub Actions API
+- automatic BEST_MSE update using GitHub Actions APIdeploy run
